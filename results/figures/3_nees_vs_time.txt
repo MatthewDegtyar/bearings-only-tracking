@@ -1,0 +1,2 @@
+Figure 3. Mean NEES over the course of a run at 600 m of starting uncertainty,
+averaged over 400 runs, with the expected value of 4 marked for reference.
