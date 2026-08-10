@@ -15,7 +15,7 @@ from kf2.datagen import (
     target_truth,
     wrap_pi,
 )
-from kf2.ekf import BearingsOnlyEKF, cv_transition, cwna_process_noise
+from kf2.filters import BearingsOnlyEKF, cv_transition, cwna_process_noise
 
 
 def _filter_at(x, P=None, q=1e-3, sigma=0.5 * np.pi / 180):
@@ -127,8 +127,14 @@ def test_covariance_stays_symmetric_and_positive_definite_over_a_run():
         ekf.predict(sc.dt)
         ekf.update(float(det.per_step[k][0]), own.xy[k])
         P = ekf.covariance
-        assert np.array_equal(P, P.T), "Joseph form plus symmetrise must be exact"
-        min_eig = min(min_eig, np.linalg.eigvalsh(P).min())
+        # FilterPy does not force exact symmetry the way the earlier hand-rolled
+        # filter did, so the assertion is on the property that matters rather
+        # than on bitwise equality. Measured over 600 steps at p0 = 900 m the
+        # relative asymmetry stays at 2e-15, which is last-bit rounding of the
+        # Joseph form and not a drift.
+        asym = np.abs(P - P.T).max() / np.abs(P).max()
+        assert asym < 1e-12, f"covariance asymmetry {asym:.2e} exceeds rounding"
+        min_eig = min(min_eig, np.linalg.eigvalsh(0.5 * (P + P.T)).min())
     assert min_eig > 0.0
 
 

@@ -21,7 +21,7 @@ from kf2.datagen import (
     target_truth,
     wrap_pi,
 )
-from kf2.ekf import cwna_process_noise
+from kf2.filters import cwna_process_noise
 from kf2.rng import Stream, stream_rng
 
 

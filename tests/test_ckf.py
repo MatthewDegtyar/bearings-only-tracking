@@ -11,9 +11,9 @@ import numpy as np
 import pytest
 
 from kf2 import Scenario, datagen, evaluate, run_monte_carlo, run_trial
-from kf2.ckf import BearingsOnlyCKF, _cubature_points
+from kf2.ckf5 import BearingsOnlyCKF5 as BearingsOnlyCKF, _cubature_points
 from kf2.config import replace
-from kf2.ekf import BearingsOnlyEKF
+from kf2.filters import BearingsOnlyEKF
 
 
 def _pair(P=None):
@@ -62,7 +62,7 @@ def test_degree_five_integrates_the_fourth_order_term_degree_three_misses():
     a rule that does not integrate fourth moments gets it wrong by an amount that
     depends on where its points sit -- which is what made the fix frame-dependent.
     """
-    from kf2.ckf import RULES
+    from kf2.ckf5 import RULES
 
     for degree, e4 in ((3, 4.0), (5, 3.0)):
         z, w = RULES[degree]
@@ -233,7 +233,7 @@ def test_one_iteration_reduces_exactly_to_plain_cubature():
     """The algebra must collapse: with x_0 = prior, A P- A' + Om + R = Pzz and
     K = Pxz / Pzz. If this drifts, the iterated filter is a different object
     from the one it claims to generalise."""
-    from kf2.ckf import IteratedCKF
+    from kf2.ckf5 import IteratedCKF
 
     x = np.array([5000.0, 3000.0, -3.0, 1.5])
     P = np.diag([400.0**2, 400.0**2, 2.0, 2.0])
@@ -251,7 +251,7 @@ def test_one_iteration_reduces_exactly_to_plain_cubature():
 
 
 def test_iteration_count_is_validated_and_scenario_driven():
-    from kf2.ckf import IteratedCKF
+    from kf2.ckf5 import IteratedCKF
     from kf2.montecarlo import ESTIMATORS
 
     with pytest.raises(ValueError):
@@ -265,7 +265,7 @@ def test_iteration_count_is_validated_and_scenario_driven():
 def test_iterated_covariance_stays_usable():
     """Iterating must not shrink the covariance once per pass -- the classic bug
     when the prior is re-applied cumulatively instead of held fixed."""
-    from kf2.ckf import IteratedCKF
+    from kf2.ckf5 import IteratedCKF
 
     x = np.array([6000.0, 4000.0, -3.0, 1.5])
     P = np.diag([800.0**2, 800.0**2, 2.0, 2.0])

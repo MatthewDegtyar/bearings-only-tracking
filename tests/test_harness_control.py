@@ -28,7 +28,7 @@ import pytest
 
 from kf2 import datagen
 from kf2.config import Scenario
-from kf2.ekf import BearingsOnlyEKF, cwna_process_noise
+from kf2.filters import BearingsOnlyEKF, cwna_process_noise
 from kf2.evaluation import nees_of
 from kf2.rng import Stream, stream_rng
 
@@ -55,8 +55,8 @@ class LinearScalarEKF(BearingsOnlyEKF):
 
     axis = 1
 
-    def predicted_bearing(self, own_xy: np.ndarray) -> float:
-        return float(SCALE * self._x[self.axis])
+    def measurement(self, x: np.ndarray, own_xy: np.ndarray) -> float:
+        return float(SCALE * np.asarray(x).ravel()[self.axis])
 
     def jacobian(self, own_xy: np.ndarray, x_lin: np.ndarray | None = None) -> np.ndarray:
         H = np.zeros((1, 4))
@@ -136,7 +136,7 @@ def test_control_detects_a_sabotaged_prediction(monkeypatch):
     def inflated_q(q, dt):
         return 1.15 * cwna_process_noise(q, dt)
 
-    monkeypatch.setattr("kf2.ekf.cwna_process_noise", inflated_q)
+    monkeypatch.setattr("kf2.filters.cwna_process_noise", inflated_q)
     sabotaged = _linear_measurement_nees(SMALL, 60.0).mean()
 
     assert abs(sabotaged - baseline) > 0.02, (
@@ -153,10 +153,12 @@ def test_control_detects_a_sabotaged_update(monkeypatch):
     def broken_update(self, z, own_xy, x_lin=None):
         H = self.jacobian(own_xy, x_lin)
         inn = self.innovation(z, own_xy, x_lin)
-        K = (self._P @ H.T) / inn.S
-        self._x = self._x + (K * inn.nu).reshape(4)
+        P = self.covariance
+        K = (P @ H.T) / inn.S
+        self._f.x = self.state + (K * inn.nu).reshape(4)
         IKH = np.eye(4) - K @ H
-        self._P = 0.5 * ((IKH @ self._P @ IKH.T) + (IKH @ self._P @ IKH.T).T)
+        broken = IKH @ P @ IKH.T          # the K R K' term deliberately dropped
+        self._f.P = 0.5 * (broken + broken.T)
         return inn
 
     monkeypatch.setattr(BearingsOnlyEKF, "update", broken_update)

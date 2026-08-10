@@ -1,30 +1,22 @@
-"""Cubature Kalman filter update for the bearings-only problem.
+"""A degree-5 cubature variant. NOT a library implementation.
 
-This is **the fix**, not a filter bake-off entry. The mechanism established in
-step 2 is that a first-order linearisation of the bearing measurement mis-states
-how uncertainty maps through ``arctan2``. Two distinct failures live under that
-heading, and the diagnostics separate them:
+FilterPy's CubatureKalmanFilter, used in :mod:`kf2.filters`, implements the
+third-degree spherical-radial rule, which is the published cubature Kalman
+filter of Arasaratnam and Haykin. This module is a departure from it: the same
+sampling update carried out with a fifth-degree fully symmetric rule.
 
-- at moderate prior uncertainty the linearisation *point* is wrong -- evaluating
-  the Jacobian at ground truth (not implementable; a diagnostic bound) recovers
-  consistency;
-- at larger prior uncertainty the *linearisation itself* is inadequate, and the
-  oracle point does not help at all.
+It lives in its own module, and is named ``ckf5`` rather than ``ckf``, so that
+nothing in the study can quietly compare a library filter against a modified one
+while calling both "the CKF". The primary comparison in the report is FilterPy's
+EKF against FilterPy's CKF. This variant is reported separately as an extension.
 
-Sampling the nonlinearity addresses both, and needs no truth at runtime.
-
-**Why cubature rather than unscented.** At these state dimensions the UKF's
-centre weight goes negative under common parameterisations, which can produce a
-non-PSD covariance -- a tuning-dependent failure that would confound the result
-with a numerical artefact. The spherical-radial cubature rule uses ``2n`` points
-with strictly positive, equal weights ``1/(2n)`` and has no free parameters.
-Same accuracy class, one fewer thing to defend.
-
-Prediction stays linear and shares :func:`kf2.ekf.cv_transition`: the
-constant-velocity dynamics are exactly linear, so sigma points would add cost and
-sampling noise while changing nothing. Only the measurement is nonlinear, so only
-the measurement update is replaced. That also keeps the comparison against the
-EKF clean -- exactly one thing differs.
+Why it exists: the third-degree rule places all its points on the coordinate
+axes, so it integrates no cross terms, and its answer on this problem turned out
+to depend on the orientation of the coordinate frame. Measured recovery varied
+between 26 and 68 per cent under rotations of a physically unchanged problem. A
+fifth-degree rule integrates the fourth moments the discarded term needs and
+returned a single value at every rotation. The construction is McNamee and
+Stenger's, applied to filtering by Jia, Xin and Cheng.
 """
 
 from __future__ import annotations
@@ -35,10 +27,10 @@ import math
 import numpy as np
 
 from .datagen import wrap_pi
-from .ekf import Innovation, cv_transition, cwna_process_noise
+from .filters import Innovation, cv_transition, cwna_process_noise
 
 
-class BearingsOnlyCKF:
+class BearingsOnlyCKF5:
     """Duck-type compatible with :class:`kf2.ekf.BearingsOnlyEKF`.
 
     Same interface, so gating, association and the Monte Carlo driver are
@@ -217,7 +209,7 @@ def _symmetrise(P: np.ndarray) -> np.ndarray:
     return 0.5 * (P + P.T)
 
 
-class IteratedCKF(BearingsOnlyCKF):
+class IteratedCKF(BearingsOnlyCKF5):
     """Iterated cubature update (iterated posterior linearisation).
 
     Motivation. The oracle diagnostic shows two mechanisms: at moderate prior

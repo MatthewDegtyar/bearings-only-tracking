@@ -3,11 +3,20 @@
 A scenario is the complete description of an experiment: geometry, kinematics,
 sensor and noise. Keeping them here rather than in the scripts means a result
 can be reproduced from a name and a seed, and that two scripts cannot silently
-disagree about what "the drone case" means.
+disagree about what a case means.
 
-Every scenario states its own reasoning. The numbers are not arbitrary and the
-comments record why each was chosen, because a reader who disagrees with a
-choice needs to know what it was standing in for.
+Everything here is close-range work with a civilian airframe. The sensor is a
+consumer 4K camera, which fixes the scale: at 70 degrees across 3840 pixels one
+pixel is 0.018 degrees, so a 0.5 m quadcopter is three pixels wide at about
+520 m and one pixel at 1.5 km. Reliable tracking therefore lives inside a few
+hundred metres, and every geometry below sits in 150 to 700 m.
+
+The bearing error is 0.5 degrees, and it is worth being clear why, because it
+looks coarse for a 4K sensor. It is not an optics figure. Centroiding a
+three-pixel blob is good to about 0.006 degrees; the gimbal readout contributes
+0.1; the airframe's MEMS attitude solution contributes 0.5. Combined in
+quadrature that is 0.51 degrees, five-sixths of it attitude. The camera is not
+the limit and a better camera would not help.
 """
 
 from __future__ import annotations
@@ -16,109 +25,116 @@ import math
 
 from .config import DEG, Scenario
 
-# ---------------------------------------------------------------------------
-# Maritime / long-range: the geometry every result in report/ was produced with.
-# ---------------------------------------------------------------------------
-
-BASELINE = Scenario(name="baseline")
-
-
-# ---------------------------------------------------------------------------
-# Drone observation, plan view
-# ---------------------------------------------------------------------------
-
 
 def _velocity(speed: float, heading_deg: float) -> tuple[float, float]:
     psi = heading_deg * DEG
     return speed * math.cos(psi), speed * math.sin(psi)
 
 
-_TGT_VX, _TGT_VY = _velocity(16.0, 35.0)
+# ---------------------------------------------------------------------------
+# A sentry drone on a fixed patrol route, watching an intruder
+# ---------------------------------------------------------------------------
 
-DRONE = Scenario(
-    name="drone",
-    # --- timing ---------------------------------------------------------
-    # An engagement is over in about a minute, and a camera runs far faster
-    # than a marine radar. 10 Hz for 60 s. The filter therefore gets many more
-    # measurements than in the maritime case, but over a far shorter baseline,
-    # which is the interesting difference: geometry diversity, not measurement
-    # count, is what makes range observable.
-    dt=0.1,
-    steps=600,
-    truth_substeps=20,
-    mc_runs=400,
-    # --- observer -------------------------------------------------------
-    # A small fixed-wing or fast quadcopter. The weave is what buys range
-    # observability, and it is deliberately fast enough to complete more than
-    # one cycle inside the engagement.
-    own_speed=25.0,
-    own_psi0_deg=0.0,
-    own_manoeuvre_amp_deg=25.0,
-    own_manoeuvre_periods=1.5,
-    # --- target ---------------------------------------------------------
-    # Opens at 1031 m on a shallow crossing course. Chosen by scanning the
-    # geometry rather than by taste: the requirement was that range stay inside
-    # 300-1100 m, that the target be detected on most steps with no blackout
-    # longer than a few seconds, and that the bearing sweep enough over the run
-    # for range to become observable at all. Head-on gives no bearing rate and
-    # is unobservable; a close beam pass is trivially observable and lets the
-    # target through at 40 m. This sits between them.
-    tgt_x0=1000.0,
-    tgt_y0=250.0,
-    tgt_vx0=_TGT_VX,
-    tgt_vy0=_TGT_VY,
-    # A hostile drone does not fly straight. This is the model error that
-    # matters: the filter assumes constant velocity and the target does not
-    # obey it. Unlike the measurement nonlinearity, this is a fault in the
-    # motion model, and whether the innovation check can see it is the question
-    # the scenario exists to answer.
-    #
-    # The amplitude was chosen by measurement, not by taste. 40 degrees over two
-    # cycles commands 2.34 m/s^2 of lateral acceleration against a filter that
-    # admits 0.32, and loses 100% of tracks -- that is not a perturbation, it is
-    # a kill, and nothing can be measured through it. 6 degrees over one cycle
-    # commands 0.175 m/s^2, displaces NEES by about 47% and loses 5% of tracks,
-    # so the effect is large enough to measure and the filter still tracks.
-    tgt_manoeuvre_amp_deg=6.0,
-    tgt_manoeuvre_periods=1.0,
-    # --- noise ----------------------------------------------------------
-    # q is the acceleration PSD, so over a run of length T the unmodelled
-    # velocity wander is sqrt(qT) and the position wander sqrt(qT^3/3). At
-    # q = 0.1 that is 2.5 m/s and 85 m over 60 s: a manoeuvrable airframe, not a
-    # ship, and not so wild that the geometry stops meaning anything. Detection
-    # rate is insensitive to this choice (83% across two decades of q), so it is
-    # set on physical grounds rather than to make the scenario behave.
-    q=0.1,
-    # A camera is a far better angle sensor than a radar. 0.25 deg is a few
-    # pixels on a narrow-field sensor.
-    sigma_bearing_deg=0.25,
-    # --- initialisation -------------------------------------------------
-    # Drone-scale, not ship-scale. Swept by the drone script.
-    p0_pos=60.0,
-    p0_vel=8.0,
-    # --- sensor ---------------------------------------------------------
-    # A gimballed camera with a wide aperture, pointed along the airframe
-    # heading. An airframe-fixed narrow camera was tried first and is the wrong
-    # model: at 60 degrees the weave sweeps the sensor off the target for 40 s
-    # of a 60 s engagement, which no fielded system would accept. At 120 the
-    # constraint still bites -- it produces blackouts of a few seconds when the
-    # weave and the target's motion work against each other -- without
-    # dominating every other effect.
-    sensor_fov_deg=120.0,
-    pd=0.95,
-    pd_half_range=2000.0,
-    pd_falloff_exponent=4.0,
-    # Clutter shares the aperture: a false detection can only appear where the
-    # sensor is actually looking.
-    clutter_fov_deg=120.0,
-    clutter_rate=0.0,
-    # --- evaluation -----------------------------------------------------
-    # 2 km is meaningless at this scale. A track 300 m adrift on an 800 m
-    # engagement is lost in any sense that matters.
-    divergence_pos_error=300.0,
+_COMMON = dict(
+    # 60 s at 10 Hz.
+    dt=0.1, steps=600, truth_substeps=10, mc_runs=400,
+    # Consumer airframe on a fixed route, camera bolted forward. The route
+    # weaves because a straight one gives no parallax and therefore no range.
+    own_speed=10.0, own_psi0_deg=0.0,
+    own_manoeuvre_amp_deg=40.0, own_manoeuvre_periods=2.0,
+    sensor_fov_deg=84.0, clutter_fov_deg=84.0, sensor_slew_deg_s=None,
+    sigma_bearing_deg=0.5,
+    # Residual airframe wobble only. Where a scenario's target manoeuvres, the
+    # manoeuvre is modelled explicitly rather than hidden in the process noise.
+    q=0.004,
+    p0_pos=150.0, p0_vel=8.0,
+    # Range is barely observable in some of these cases, so a threshold much
+    # tighter than this would be measuring the physics rather than divergence.
+    divergence_pos_error=400.0,
 )
 
-SCENARIOS = {sc.name: sc for sc in (BASELINE, DRONE)}
+# The intruder is being flown by a person looking at something: it holds a
+# heading for a few seconds, stops to look, then moves off again. This is the
+# hard case, and the honest one.
+INSPECTING = Scenario(
+    name="inspecting",
+    tgt_x0=550.0, tgt_y0=220.0, tgt_vx0=0.0, tgt_vy0=0.0,
+    tgt_motion="sporadic",
+    tgt_poi_x=550.0, tgt_poi_y=220.0, tgt_poi_radius=110.0,
+    tgt_segment_mean_s=6.0, tgt_speed_max=12.0, tgt_hover_prob=0.35,
+    # Sized for a target that changes velocity by up to 12 m/s every few
+    # seconds. Matching the truth's q here would be wrong: the manoeuvre is
+    # real motion the filter cannot see coming, not sensor noise.
+    q_filter=4.0,
+    **_COMMON,
+)
+
+# The same patrol against a target that holds a course. Everything else is
+# identical, so the difference isolates what the target's predictability is
+# worth: range error falls from about 155 m to about 24 m.
+#
+# The start and course were chosen so the intruder stays in the forward cone as
+# long as the inspecting one does. An earlier version put it crossing close
+# ahead, where it swept past the sentry and ended up behind: bearing ran from 22
+# degrees to 140 and detection fell to 26 per cent against the inspecting case's
+# 52. That made the comparison worthless, since the transiting case was then
+# winning on range while being handed half the measurements. Starting it further
+# out and sending it across rather than past holds detection at 53 per cent,
+# matching the inspecting case, so what differs between them is observability
+# alone.
+TRANSITING = Scenario(
+    name="transiting",
+    tgt_x0=700.0, tgt_y0=200.0,
+    tgt_vx0=_velocity(5.0, 90.0)[0], tgt_vy0=_velocity(5.0, 90.0)[1],
+    tgt_motion="constant", q_filter=0.05,
+    **_COMMON,
+)
+
+# A steady target again, but the patrol flies straight. Without own-ship
+# acceleration there is no parallax, and range degrades even though the target
+# is behaving. Range needs both ingredients.
+STRAIGHT_ROUTE = Scenario(
+    name="straight-route",
+    **{**_COMMON, "own_manoeuvre_amp_deg": 0.0},
+    tgt_x0=700.0, tgt_y0=200.0,
+    tgt_vx0=_velocity(5.0, 90.0)[0], tgt_vy0=_velocity(5.0, 90.0)[1],
+    tgt_motion="constant", q_filter=0.05,
+)
+
+# The observer turns toward the intruder as soon as it sees it, and keeps
+# turning toward the latest measured bearing. The intruder holds a course with a
+# sinusoidal weave on top, so it is predictable in the mean but never exactly
+# constant-velocity.
+#
+# This is the scenario that contradicts the obvious tactic. Flying at the target
+# is what an operator would do, and it buys a great deal: the target stays in the
+# forward cone so detection goes from about half the scans to all of them, the
+# range closes from 728 m to 235 m, and angular accuracy improves from 0.28 to
+# 0.12 degrees. It also makes range estimation distinctly worse, 120 m against
+# 75 m for the weaving route.
+#
+# The reason is not subtle once stated. Range is observable only through observer
+# acceleration that has a component across the line of sight; acceleration
+# straight down the bearing contributes nothing, which is Fogel and Gavish's
+# necessary-but-not-sufficient condition. A pursuing observer accelerates almost
+# entirely along the line of sight by construction, so it collects twice the
+# measurements and learns less from them about distance. The bearing sweep tells
+# the same story: 30 degrees pursuing against 54 weaving.
+PURSUING = Scenario(
+    name="pursuing",
+    **{**_COMMON, "own_manoeuvre_amp_deg": 0.0},
+    tgt_x0=700.0, tgt_y0=200.0,
+    tgt_vx0=_velocity(5.0, 90.0)[0], tgt_vy0=_velocity(5.0, 90.0)[1],
+    tgt_motion="sinusoid",
+    tgt_manoeuvre_amp_deg=25.0,
+    tgt_manoeuvre_periods=3.0,
+    q_filter=0.05,
+    own_pursuit=True,
+    own_pursuit_turn_rate_deg_s=12.0,
+    own_pursuit_hold_s=3.0,
+)
+
+SCENARIOS = {sc.name: sc for sc in (INSPECTING, TRANSITING, STRAIGHT_ROUTE, PURSUING)}
 
 
 def get(name: str) -> Scenario:

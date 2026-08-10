@@ -20,7 +20,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.stats import chi2
 
-from .ekf import BearingsOnlyEKF, Innovation
+from .filters import BearingsOnlyEKF, Innovation
 
 
 def gate_threshold(prob: float, dim: int = 1) -> float:

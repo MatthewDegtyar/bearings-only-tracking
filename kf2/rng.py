@@ -35,6 +35,7 @@ class Stream(IntEnum):
     INIT = 3
     CLUTTER = 4
     DETECTION = 5
+    TARGET_MANOEUVRE = 6
 
 
 def stream_rng(seed: int, run: int, stream: Stream) -> np.random.Generator:

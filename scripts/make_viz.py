@@ -25,25 +25,32 @@ import sys
 import webbrowser
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-TEMPLATE = ROOT / "scripts" / "viz_template.html"
 PLACEHOLDER = "__DATA__"
 
 
-def build(data_path: pathlib.Path, out: pathlib.Path) -> pathlib.Path:
+def build(data_path: pathlib.Path, out: pathlib.Path,
+          template: pathlib.Path) -> pathlib.Path:
     if not data_path.exists():
         sys.exit(
             f"{data_path} not found. Run:\n"
             f"  python3 scripts/export_sim.py --scenario drone --run 0 --stride 2"
         )
-    template = TEMPLATE.read_text()
-    if PLACEHOLDER not in template:
-        sys.exit(f"{TEMPLATE} has no {PLACEHOLDER} placeholder")
+    if not template.exists():
+        sys.exit(f"{template} not found")
+    tpl = template.read_text()
+    n = tpl.count(PLACEHOLDER)
+    if n != 1:
+        sys.exit(
+            f"{template} contains the placeholder {n} times; it must be exactly one. "
+            "More than one means the data block gets substituted somewhere else too, "
+            "which silently breaks the built page."
+        )
 
     data = data_path.read_text()
     json.loads(data)  # fail here rather than silently in the browser
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(template.replace(PLACEHOLDER, data))
+    out.write_text(tpl.replace(PLACEHOLDER, data))
     return out
 
 
@@ -72,15 +79,26 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", type=pathlib.Path, default=ROOT / "results" / "sim.json")
     ap.add_argument("--out", type=pathlib.Path, default=ROOT / "viz" / "drone_sim.html")
+    ap.add_argument("--template", type=pathlib.Path,
+                    default=ROOT / "scripts" / "viz_template.html",
+                    help="viz_template.html for one run, viz_compare.html for the case set")
+    ap.add_argument("--pages", action="store_true",
+                    help="also write docs/index.html, which is what GitHub Pages serves")
     ap.add_argument("--serve", action="store_true", help="serve on localhost after building")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--no-open", action="store_true", help="do not open a browser")
     a = ap.parse_args()
 
-    out = build(a.data, a.out)
+    out = build(a.data, a.out, a.template)
     kb = out.stat().st_size / 1024
     print(f"wrote {out} ({kb:.0f} KB, self-contained)")
     print(f"open directly:  file://{out}")
+
+    if a.pages:
+        pages = ROOT / "docs" / "index.html"
+        pages.parent.mkdir(exist_ok=True)
+        pages.write_text(out.read_text())
+        print(f"wrote {pages} (GitHub Pages entry point)")
 
     if a.serve:
         serve(out.parent, out.name, a.port, not a.no_open)

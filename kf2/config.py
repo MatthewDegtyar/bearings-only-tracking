@@ -45,6 +45,23 @@ class Scenario:
     own_x0: float = 0.0
     own_y0: float = 0.0
 
+    # --- observer pursuit (defaults are 'off') ---------------------------
+    own_pursuit: bool = False
+    """Steer the observer toward the target once it has been seen.
+
+    The observer turns toward the most recent *measured bearing*, not toward any
+    filter estimate. That is both what a real airframe can do, since a bearing
+    needs no range, and what keeps the ownship track independent of which
+    estimator is running: swapping EKF for CKF must not change the flight path,
+    or the two would no longer see the same measurements.
+
+    Off by default, so every earlier scenario reproduces bit-for-bit."""
+    own_pursuit_turn_rate_deg_s: float = 12.0
+    """Turn rate limit while pursuing [deg/s]."""
+    own_pursuit_hold_s: float = 3.0
+    """How long a bearing stays actionable after the last detection [s]. Beyond
+    this the observer holds its heading rather than chasing a stale bearing."""
+
     # --- target (truth) ---------------------------------------------------
     tgt_x0: float = 6000.0
     tgt_y0: float = 4000.0
@@ -56,6 +73,30 @@ class Scenario:
     # with psi_t0 and speed taken from (tgt_vx0, tgt_vy0). amp = 0 leaves the
     # target on the constant-velocity path the filter assumes, which is the
     # behaviour every earlier result was produced with.
+    tgt_motion: str = "constant"
+    """How the target flies: "constant", "sinusoid" or "sporadic".
+
+    "sporadic" is a piecewise-constant velocity process: the operator holds a
+    heading and speed for a while, stops to look at something, then moves off
+    on a new one. Segment durations are exponential and each segment draws a
+    fresh heading and speed, with a chance of hovering outright.
+
+    This is the honest model for a human flying an inspection, and it is the
+    hard case for a tracker, because the constant-velocity assumption the filter
+    makes is violated at every segment boundary rather than smoothly."""
+
+    tgt_poi_x: float = 0.0
+    tgt_poi_y: float = 0.0
+    tgt_poi_radius: float = 120.0
+    """The intruder is inspecting something, so it stays near it. Beyond this
+    radius the next segment is biased back toward the point of interest."""
+    tgt_segment_mean_s: float = 6.0
+    """Mean duration of one constant-velocity leg [s]."""
+    tgt_speed_max: float = 12.0
+    """Fastest leg [m/s]. Consumer airframes cruise well below their limit."""
+    tgt_hover_prob: float = 0.35
+    """Chance that a leg is a hover. Inspection is mostly stopping and looking."""
+
     tgt_manoeuvre_amp_deg: float = 0.0
     """Peak heading excursion of the target [deg]. 0 disables the manoeuvre.
 
@@ -75,6 +116,18 @@ class Scenario:
     camera sees perhaps 60 degrees, so the observer must point at the target to
     detect it -- and the manoeuvre that makes range observable is the same
     manoeuvre that swings the target out of frame. That conflict is the point."""
+
+    sensor_slew_deg_s: float | None = None
+    """Maximum rate at which the sensor can be pointed [deg/s].
+
+    None bolts the sensor to the platform heading, which is what every earlier
+    result assumed and is the right model for a fixed forward-looking seeker.
+    Set it and the sensor is gimballed: the boresight turns toward the contact
+    at up to this rate, which is what an operator or an autopilot actually does
+    and what makes a narrow aperture usable at all. With the boresight fixed to
+    heading, a straight-flying observer with a 60 degree aperture detects the
+    target on zero scans, because the boresight never moves and the bearing
+    drifts off it and never returns."""
 
     pd_half_range: float | None = None
     """Range at which detection probability falls to half of ``pd`` [m].
@@ -133,6 +186,33 @@ class Scenario:
     """What R the filter assumes: "true" (track the measured SNR), "mean"
     (one constant, RMS over the nominal geometry) or "best" (one constant,
     best-case SNR). Only meaningful when snr_enabled."""
+
+    # --- interceptor (Phase 5; only used by scenarios that fly one) --------
+    # The interceptor never sees the target. It is vectored on whatever the
+    # sentry's filter believes, so the filter's error arrives as a miss distance
+    # rather than as a covariance statistic.
+    int_x0: float = 0.0
+    int_y0: float = 0.0
+    int_psi0_deg: float = 0.0
+    """Initial heading. Deliberately not aimed at the target: the interceptor
+    flies its launch heading until it commits, then has to turn."""
+    int_speed: float = 0.0
+    """Interceptor speed [m/s]. 0 means no interceptor in this scenario."""
+    int_turn_rate_deg_s: float = 6.0
+    """Turn rate limit [deg/s]. A hard turn late costs more than a gentle one
+    early, which is what makes an early, wrong solution expensive."""
+    int_commit_time: float = 0.0
+    """Time before guidance engages [s]. Until then the interceptor flies its
+    launch heading, which is how a late commit on a better track is modelled."""
+    int_single_shot: bool = False
+    """Freeze the aim point at commit instead of updating it.
+
+    With continuous guidance the interceptor keeps correcting until closest
+    approach, by which time the range has closed and the estimate is good, so
+    the miss says almost nothing about the track that produced it. A fire and
+    forget weapon takes one solution and flies it, which is what makes the
+    estimate error at the moment of commitment the thing that decides the
+    outcome. That is the case worth simulating."""
 
     # --- estimator options ------------------------------------------------
     ckf_degree: int = 5
@@ -195,10 +275,26 @@ class Scenario:
             raise ValueError("pd must be in (0, 1]")
         if self.clutter_rate < 0.0:
             raise ValueError("clutter_rate must be >= 0")
+        if self.own_pursuit_turn_rate_deg_s <= 0.0:
+            raise ValueError("own_pursuit_turn_rate_deg_s must be > 0")
+        if self.own_pursuit_hold_s < 0.0:
+            raise ValueError("own_pursuit_hold_s must be >= 0")
+        if self.tgt_motion not in ("constant", "sinusoid", "sporadic"):
+            raise ValueError("tgt_motion must be 'constant', 'sinusoid' or 'sporadic'")
+        if self.tgt_segment_mean_s <= 0.0:
+            raise ValueError("tgt_segment_mean_s must be > 0")
+        if self.tgt_speed_max < 0.0:
+            raise ValueError("tgt_speed_max must be >= 0")
+        if not 0.0 <= self.tgt_hover_prob <= 1.0:
+            raise ValueError("tgt_hover_prob must be in [0, 1]")
+        if self.tgt_poi_radius <= 0.0:
+            raise ValueError("tgt_poi_radius must be > 0")
         if self.tgt_manoeuvre_amp_deg < 0.0:
             raise ValueError("tgt_manoeuvre_amp_deg must be >= 0")
         if not 0.0 < self.sensor_fov_deg <= 360.0:
             raise ValueError("sensor_fov_deg must be in (0, 360]")
+        if self.sensor_slew_deg_s is not None and self.sensor_slew_deg_s <= 0.0:
+            raise ValueError("sensor_slew_deg_s must be > 0")
         if self.pd_half_range is not None and self.pd_half_range <= 0.0:
             raise ValueError("pd_half_range must be > 0")
         if self.pd_falloff_exponent <= 0.0:
@@ -213,6 +309,12 @@ class Scenario:
             raise ValueError("divergence_settle_frac must be in [0, 1)")
         if not 0.0 < self.max_ci_width_frac_nis < 1.0:
             raise ValueError("max_ci_width_frac_nis must be in (0, 1)")
+        if self.int_speed < 0.0:
+            raise ValueError("int_speed must be >= 0")
+        if self.int_turn_rate_deg_s <= 0.0:
+            raise ValueError("int_turn_rate_deg_s must be > 0")
+        if self.int_commit_time < 0.0:
+            raise ValueError("int_commit_time must be >= 0")
         if self.ckf_degree not in (3, 5):
             raise ValueError("ckf_degree must be 3 or 5")
         if self.ckf_iterations < 1:

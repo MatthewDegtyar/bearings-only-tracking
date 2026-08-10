@@ -31,9 +31,8 @@ from kf2.scenarios import get  # noqa: E402
 
 
 def trace(sc, run: int, estimator: str) -> dict:
-    own = datagen.ownship_track(sc)
     truth = datagen.target_truth(sc, run)
-    detections = datagen.generate_detections(sc, truth, own, run)
+    own, detections = datagen.engagement(sc, truth, run)
     threshold = gate_threshold(sc.gate_prob, dim=1)
 
     filt = ESTIMATORS[estimator](sc)
@@ -63,7 +62,9 @@ def trace(sc, run: int, estimator: str) -> dict:
             measured[k] = a.z
         record(k)
 
-    vis = datagen.in_field_of_view(sc, datagen.bearing(truth[:, :2], own.xy), own)
+    true_b = datagen.bearing(truth[:, :2], own.xy)
+    vis = datagen.in_field_of_view(sc, true_b, own)
+    boresight = datagen.sensor_boresight(sc, true_b, own)
     rng = datagen.target_range(truth, own)
     err = np.hypot(*(truth[:, :2] - est[:, :2]).T)
 
@@ -74,6 +75,9 @@ def trace(sc, run: int, estimator: str) -> dict:
         estimator=estimator,
         t=r3(own.t),
         own=dict(x=r3(own.x), y=r3(own.y), psi=r3(own.psi)),
+        # Where the sensor is actually pointing, which is the platform heading
+        # only when the sensor is bolted to the airframe.
+        boresight=[round(float(v), 5) for v in boresight],
         truth=dict(x=r3(truth[:, 0]), y=r3(truth[:, 1])),
         est=dict(x=r3(est[:, 0]), y=r3(est[:, 1])),
         # Upper triangle of the position covariance, for the 1-sigma ellipse.
@@ -94,6 +98,10 @@ def main() -> int:
     ap.add_argument("--estimators", default="ekf")
     ap.add_argument("--stride", type=int, default=2, help="keep every Nth step")
     ap.add_argument("--out", type=pathlib.Path, default=pathlib.Path("results/sim.json"))
+    ap.add_argument("--curves", type=pathlib.Path, default=pathlib.Path("results/sweep_curves.npz"),
+                    help="ensemble NEES curves from scripts/sweep.py")
+    ap.add_argument("--curves-p0", type=int, default=600,
+                    help="which initial-uncertainty point to take the ensemble from")
     a = ap.parse_args()
 
     sc = get(a.scenario)
@@ -106,7 +114,32 @@ def main() -> int:
             for key in ("own", "truth", "est", "cov"):
                 tr[key] = {k: v[:: a.stride] for k, v in tr[key].items()}
 
+    # The ensemble. A single run cannot show the correction: across surviving
+    # runs the cubature filter removes anywhere from +127% to -125% of the
+    # EKF's error depending on which one you pick, and the median run shows it
+    # doing worse. The 43% figure is a mean over 400 runs, so the only honest
+    # way to show it is to show the mean.
+    ensemble = None
+    if a.curves.exists():
+        import numpy as _np
+        cur = _np.load(a.curves)
+        want = {e: f"nees_{a.curves_p0}_{e}" for e in ("ekf", "ckf", "oracle")}
+        have = {e: k for e, k in want.items() if k in cur.files}
+        if have:
+            step = max(1, len(cur["t"]) // 400)
+            ensemble = dict(
+                p0=a.curves_p0,
+                t=[round(float(v), 2) for v in cur["t"][::step]],
+                nees={e: [round(float(v), 4) for v in cur[k][::step]] for e, k in have.items()},
+            )
+            print(f"  ensemble: p0={a.curves_p0} m, {', '.join(have)} "
+                  f"({len(ensemble['t'])} points)")
+        else:
+            print(f"  no ensemble curves for p0={a.curves_p0}; have "
+                  f"{sorted({k.split('_')[1] for k in cur.files if k.startswith('nees_')})}")
+
     payload = dict(
+        ensemble=ensemble,
         scenario=dict(
             name=sc.name, dt=sc.dt * a.stride, steps=len(traces[list(traces)[0]]["t"]),
             duration=sc.duration, own_speed=sc.own_speed, tgt_speed=sc.tgt_speed,

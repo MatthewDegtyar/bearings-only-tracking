@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from scipy.stats import chi2
 
-from kf2.ekf import BearingsOnlyEKF
+from kf2.filters import BearingsOnlyEKF
 from kf2.gating import associate, gate_threshold, truncated_chi2_moments
 
 

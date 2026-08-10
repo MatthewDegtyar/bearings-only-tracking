@@ -1,3 +1,0 @@
-Figure 1. Departure of each check from its expected value as the filter's starting
-uncertainty is increased, for the ordinary EKF, over 400 runs at each
-point.

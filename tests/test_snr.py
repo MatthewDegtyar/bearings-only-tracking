@@ -162,8 +162,8 @@ def test_bad_assumption_is_rejected():
 
 
 def test_filter_measurement_noise_is_settable():
-    from kf2.ckf import BearingsOnlyCKF
-    from kf2.ekf import BearingsOnlyEKF
+    from kf2.ckf5 import BearingsOnlyCKF5 as BearingsOnlyCKF
+    from kf2.filters import BearingsOnlyEKF
 
     for cls in (BearingsOnlyEKF, BearingsOnlyCKF):
         f = cls(1e-3, 0.01)

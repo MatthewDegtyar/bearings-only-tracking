@@ -17,8 +17,8 @@ import numpy as np
 
 from . import datagen
 from .config import Scenario
-from .ckf import BearingsOnlyCKF, IteratedCKF
-from .ekf import BearingsOnlyEKF
+from .ckf5 import BearingsOnlyCKF5, IteratedCKF
+from .filters import BearingsOnlyCKF, BearingsOnlyEKF
 from .evaluation import (
     GateReport,
     evaluate_consistency,
@@ -81,25 +81,24 @@ class McResult:
 #: Values are factories taking the Scenario, so estimator options live in the
 #: scenario like everything else that can change a number.
 ESTIMATORS = {
+    # The two being compared, both from FilterPy.
     "ekf": lambda sc: BearingsOnlyEKF(sc.filter_q, sc.sigma_bearing),
-    "ckf": lambda sc: BearingsOnlyCKF(sc.filter_q, sc.sigma_bearing, sc.ckf_degree),
+    "ckf": lambda sc: BearingsOnlyCKF(sc.filter_q, sc.sigma_bearing),
+    # A departure from the library: the same sampling update at degree 5.
+    # Named so it cannot be mistaken for the library filter. See kf2/ckf5.py.
+    "ckf5": lambda sc: BearingsOnlyCKF5(sc.filter_q, sc.sigma_bearing, 5),
+    # Kept only because earlier work measured it; not part of the comparison.
+    # Keyword arguments throughout: positional order here was silently wrong once.
     "ickf": lambda sc: IteratedCKF(
-        sc.filter_q,
-        sc.sigma_bearing,
-        sc.ckf_iterations,
-        sc.ckf_iteration_tol,
-        sc.ckf_sample_from,
-        sc.ckf_degree,
+        q=sc.filter_q,
+        sigma_bearing=sc.sigma_bearing,
+        iterations=sc.ckf_iterations,
+        tol=sc.ckf_iteration_tol,
+        sample_from=sc.ckf_sample_from,
+        degree=sc.ckf_degree,
     ),
 }
 
-#: Estimators that are handed ground truth as their linearisation point.
-#: **Not implementable.** These exist only to bound what is achievable: if the
-#: oracle removes an error, the linearisation *point* is the mechanism; if it
-#: does not, the linearisation itself is. Keeping them in the same harness is
-#: what stops the diagnostic and the headline tables drifting apart -- an earlier
-#: version ran the oracle as a separate script at a different run count and the
-#: two disagreed by 0.2 in NEES for no stated reason.
 ORACLE_ESTIMATORS = {"oracle"}
 ESTIMATORS["oracle"] = ESTIMATORS["ekf"]
 
@@ -110,82 +109,33 @@ def run_trial(
     own: datagen.OwnshipTrack | None = None,
     estimator: str = "ekf",
 ) -> RunResult:
-    """Execute one trial. Pure in ``(scenario, run, estimator)`` -- no shared state."""
-    own = datagen.ownship_track(sc) if own is None else own
-    truth = datagen.target_truth(sc, run)
-    detections = datagen.generate_detections(sc, truth, own, run)
-    threshold = gate_threshold(sc.gate_prob, dim=1)
+    """Execute one trial. Pure in ``(scenario, run, estimator)``.
 
-    try:
-        factory = ESTIMATORS[estimator]
-    except KeyError:
-        raise ValueError(f"unknown estimator {estimator!r}; have {sorted(ESTIMATORS)}") from None
-    ekf = factory(sc)
-    ekf.initialise(datagen.initial_estimate(sc, truth[0], run), datagen.initial_covariance(sc))
+    A projection of :func:`kf2.run.track` down to the scalars the statistics
+    need. The loop itself lives there and is shared with every other consumer,
+    so the numbers behind a figure and the numbers behind a table cannot come
+    from two subtly different implementations.
+    """
+    from .run import track as _track
 
-    n = sc.steps + 1
-    nees = np.full(n, np.nan)
-    nis = np.full(n, np.nan)
-    pos_err = np.zeros(n)
-    vel_err = np.zeros(n)
-    pos_sigma = np.zeros(n)
-    accepted = np.zeros(n, dtype=bool)
-    n_candidates = np.zeros(n, dtype=int)
-    misassociated = 0
-
-    def record(k: int) -> None:
-        e = truth[k] - ekf.state
-        P = ekf.covariance
-        pos_err[k] = float(np.hypot(e[0], e[1]))
-        vel_err[k] = float(np.hypot(e[2], e[3]))
-        pos_sigma[k] = float(np.sqrt(P[0, 0] + P[1, 1]))
-        # NaN when P is unusable: a broken covariance is reported, not absorbed.
-        nees[k] = nees_of(e, P)
-
-    oracle = estimator in ORACLE_ESTIMATORS
-
-    # What R the filter assumes each step. None means "leave it alone", which is
-    # the path taken whenever the SNR model is off -- so results stay identical.
-    filter_sigma = None
-    if sc.snr_enabled:
-        assumed = assumed_sigma(sc, own.xy, own.t)
-        # "true" means the filter tracks the SNR it measures, which needs the
-        # realised range. A receiver does measure its own SNR, so this is
-        # available at runtime without ground truth.
-        filter_sigma = datagen.measurement_sigma(sc, truth, own) if assumed is None else assumed
-
-    record(0)
-    for k in range(1, n):
-        ekf.predict(sc.dt)
-        if filter_sigma is not None:
-            ekf.set_measurement_noise(filter_sigma[k])
-        x_lin = truth[k] if oracle else None
-        assoc = associate(ekf, own.xy[k], detections.per_step[k], threshold, x_lin)
-        n_candidates[k] = assoc.n_candidates
-        if assoc.accepted:
-            ekf.update(assoc.z, own.xy[k], x_lin)
-            nis[k] = assoc.nis
-            accepted[k] = True
-            if detections.truth_index[k] is not None and assoc.picked_index != detections.truth_index[k]:
-                misassociated += 1
-        record(k)
-
+    tr = _track(sc, run, estimator, own)
     return RunResult(
         run=run,
-        nees=nees,
-        nis=nis,
-        pos_err=pos_err,
-        vel_err=vel_err,
-        pos_sigma=pos_sigma,
-        accepted=accepted,
-        n_candidates=n_candidates,
-        misassociated=misassociated,
-        truth=truth,
+        nees=tr.nees,
+        nis=tr.nis,
+        pos_err=tr.pos_err,
+        vel_err=tr.vel_err,
+        pos_sigma=tr.pos_sigma,
+        accepted=tr.accepted,
+        n_candidates=tr.n_candidates,
+        misassociated=tr.misassociated,
+        truth=tr.truth,
     )
 
 
 def run_monte_carlo(sc: Scenario, progress: bool = False, estimator: str = "ekf") -> McResult:
-    own = datagen.ownship_track(sc)
+    # Under pursuit the track differs per run, so it cannot be shared.
+    own = None if sc.own_pursuit else datagen.ownship_track(sc)
     results = []
     truth_sum = np.zeros((sc.steps + 1, 4))
     for run in range(sc.mc_runs):

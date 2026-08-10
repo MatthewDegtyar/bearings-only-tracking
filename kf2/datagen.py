@@ -24,6 +24,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import math
+
 import numpy as np
 
 from .config import DEG, Scenario
@@ -154,6 +156,48 @@ def target_heading(sc: Scenario, t) -> np.ndarray:
     return sc.tgt_psi0 + amp * np.sin(TWO_PI * sc.tgt_manoeuvre_periods * t / T)
 
 
+def _sporadic_velocity(sc: Scenario, run: int) -> np.ndarray:
+    """Velocity profile for a human-flown inspection, at substep resolution.
+
+    Piecewise constant: hold a heading and speed for an exponentially
+    distributed while, then pick new ones. A fraction of legs are hovers. When
+    the intruder has wandered outside ``tgt_poi_radius`` of the thing it is
+    inspecting, the next leg is biased back toward it, which is what keeps the
+    track in the sentry's neighbourhood instead of flying off.
+
+    Drawn from its own stream, so changing the sensor or the estimator cannot
+    perturb the intruder's behaviour and scenarios stay paired.
+    """
+    rng = stream_rng(sc.seed, run, Stream.TARGET_MANOEUVRE)
+    sub = sc.truth_substeps
+    n = sc.steps * sub + 1
+    h = sc.dt / sub
+    v = np.zeros((n, 2))
+    p = np.array([sc.tgt_x0, sc.tgt_y0], dtype=float)
+    poi = np.array([sc.tgt_poi_x, sc.tgt_poi_y], dtype=float)
+
+    k = 0
+    while k < n:
+        leg = max(1, int(rng.exponential(sc.tgt_segment_mean_s) / h))
+        if rng.random() < sc.tgt_hover_prob:
+            vel = np.zeros(2)
+        else:
+            offset = p - poi
+            if np.hypot(*offset) > sc.tgt_poi_radius:
+                # Head back, give or take 60 degrees of operator discretion.
+                base = math.atan2(-offset[1], -offset[0])
+                psi = base + rng.uniform(-np.pi / 3, np.pi / 3)
+            else:
+                psi = rng.uniform(-np.pi, np.pi)
+            speed = sc.tgt_speed_max * rng.uniform(0.25, 1.0)
+            vel = speed * np.array([math.cos(psi), math.sin(psi)])
+        end = min(n, k + leg)
+        v[k:end] = vel
+        p = p + vel * h * (end - k)
+        k = end
+    return v
+
+
 def _manoeuvre_increments(sc: Scenario) -> np.ndarray:
     """Deterministic per-substep velocity increments from the target manoeuvre.
 
@@ -166,7 +210,7 @@ def _manoeuvre_increments(sc: Scenario) -> np.ndarray:
     Returns exact zeros when the manoeuvre is off, so every earlier result
     reproduces bit-for-bit.
     """
-    if sc.tgt_manoeuvre_amp_deg == 0.0:
+    if sc.tgt_motion != "sinusoid" or sc.tgt_manoeuvre_amp_deg == 0.0:
         return np.zeros((sc.steps, sc.truth_substeps, 2))
     sub = sc.truth_substeps
     h = sc.dt / sub
@@ -230,7 +274,12 @@ def target_truth(sc: Scenario, run: int) -> np.ndarray:
     """Target truth sampled at the filter rate. Shape (steps + 1, 4)."""
     rng = stream_rng(sc.seed, run, Stream.PROCESS)
     x0 = np.array([sc.tgt_x0, sc.tgt_y0, sc.tgt_vx0, sc.tgt_vy0], dtype=float)
-    dv = _velocity_increments(sc, rng) + _manoeuvre_increments(sc)
+    if sc.tgt_motion == "sporadic":
+        v = _sporadic_velocity(sc, run)
+        x0 = np.array([sc.tgt_x0, sc.tgt_y0, v[0, 0], v[0, 1]], dtype=float)
+        dv = _velocity_increments(sc, rng) + np.diff(v, axis=0).reshape(sc.steps, sc.truth_substeps, 2)
+    else:
+        dv = _velocity_increments(sc, rng) + _manoeuvre_increments(sc)
     return _integrate_em(sc, dv, x0)
 
 
@@ -282,11 +331,23 @@ class Detections:
 def generate_detections(sc: Scenario, truth: np.ndarray, own: OwnshipTrack, run: int) -> Detections:
     """Generate one scan of bearings per time step.
 
+    Open loop only. Under pursuit the observer's path depends on what it has
+    already detected, so a track built in advance is the wrong one and any
+    detections computed against it describe a different engagement. Use
+    :func:`engagement` instead; this raises rather than returning a plausible
+    wrong answer, which it did once.
+
     Noise, detection and clutter draw from separate streams, and the measurement
     noise is drawn for *every* step regardless of whether the target is detected.
     Both choices keep the streams aligned when pd or clutter_rate changes, so
     scenarios stay paired under common random numbers.
     """
+    if sc.own_pursuit:
+        raise ValueError(
+            "this scenario pursues, so the observer track depends on the detections; "
+            "call datagen.engagement(sc, truth, run) instead"
+        )
+
     rng_meas = stream_rng(sc.seed, run, Stream.MEASUREMENT)
     rng_det = stream_rng(sc.seed, run, Stream.DETECTION)
     rng_clutter = stream_rng(sc.seed, run, Stream.CLUTTER)
@@ -302,6 +363,7 @@ def generate_detections(sc: Scenario, truth: np.ndarray, own: OwnshipTrack, run:
     # One uniform draw per step whatever the settings, so changing the field of
     # view or the range fall-off cannot desynchronise the stream and scenarios
     # stay paired under common random numbers.
+    boresight = sensor_boresight(sc, true_b, own)
     u = rng_det.random(n)
     detected = (u < detection_probability(sc, truth, own)) & in_field_of_view(sc, true_b, own)
     n_clutter = rng_clutter.poisson(sc.clutter_rate, size=n) if sc.clutter_rate > 0 else np.zeros(n, int)
@@ -315,7 +377,7 @@ def generate_detections(sc: Scenario, truth: np.ndarray, own: OwnshipTrack, run:
         # heading -- it is not placed relative to the target, which would
         # quietly make association easier than it is.
         m = int(n_clutter[k])
-        false_b = wrap_pi(own.psi[k] + fov * (rng_clutter.random(m) - 0.5)) if m else np.empty(0)
+        false_b = wrap_pi(boresight[k] + fov * (rng_clutter.random(m) - 0.5)) if m else np.empty(0)
 
         # Drawn for every scan that has clutter, whether or not the target was
         # detected. Drawing it only on detection would desynchronise the clutter
@@ -334,6 +396,28 @@ def generate_detections(sc: Scenario, truth: np.ndarray, own: OwnshipTrack, run:
     return Detections(per_step=per_step, truth_index=truth_index)
 
 
+def sensor_boresight(sc: Scenario, true_bearing: np.ndarray, own: OwnshipTrack) -> np.ndarray:
+    """Direction the sensor is pointing at each step [rad].
+
+    Without ``sensor_slew_deg_s`` the sensor looks along the platform heading.
+    With it, the sensor is gimballed and turns toward the contact at up to the
+    stated rate, starting from the heading. It lags a fast-crossing target and
+    catches up when the geometry allows, which is what puts the target outside a
+    narrow aperture occasionally rather than never or always.
+    """
+    if sc.sensor_slew_deg_s is None:
+        return own.psi
+    max_step = sc.sensor_slew_deg_s * DEG * sc.dt
+    b = np.asarray(true_bearing, dtype=float)
+    out = np.empty_like(b)
+    psi = float(own.psi[0])
+    for k in range(len(b)):
+        err = wrap_pi(b[k] - psi)
+        psi = wrap_pi(psi + np.clip(err, -max_step, max_step))
+        out[k] = psi
+    return out
+
+
 def in_field_of_view(sc: Scenario, true_bearing: np.ndarray, own: OwnshipTrack) -> np.ndarray:
     """Whether the target lies inside the sensor's aperture at each step.
 
@@ -343,7 +427,7 @@ def in_field_of_view(sc: Scenario, true_bearing: np.ndarray, own: OwnshipTrack) 
     """
     if sc.sensor_fov_deg >= 360.0:
         return np.ones(len(own.t), dtype=bool)
-    off_axis = np.abs(wrap_pi(np.asarray(true_bearing) - own.psi))
+    off_axis = np.abs(wrap_pi(np.asarray(true_bearing) - sensor_boresight(sc, true_bearing, own)))
     return off_axis <= 0.5 * sc.sensor_fov_deg * DEG
 
 
@@ -363,6 +447,93 @@ def detection_probability(sc: Scenario, truth: np.ndarray, own: OwnshipTrack) ->
         return np.full(n, sc.pd)
     r = target_range(truth, own)
     return sc.pd / (1.0 + (r / sc.pd_half_range) ** sc.pd_falloff_exponent)
+
+
+def engagement(sc: Scenario, truth: np.ndarray, run: int) -> tuple[OwnshipTrack, "Detections"]:
+    """Ownship track and detections together.
+
+    Without pursuit these are independent and this is just the two existing
+    calls in order. With pursuit they are coupled: where the observer flies
+    depends on what it has seen, and what it sees depends on where it flew. The
+    loop below steps them forward together.
+
+    The observer steers on the measured bearing only. It never touches a filter
+    estimate, so the flight path is the same whichever estimator is running and
+    the two still see identical measurements. That property is asserted in the
+    tests, because losing it would quietly invalidate every EKF/CKF comparison.
+    """
+    if not sc.own_pursuit:
+        own = ownship_track(sc)
+        return own, generate_detections(sc, truth, own, run)
+
+    rng_meas = stream_rng(sc.seed, run, Stream.MEASUREMENT)
+    rng_det = stream_rng(sc.seed, run, Stream.DETECTION)
+    rng_clutter = stream_rng(sc.seed, run, Stream.CLUTTER)
+
+    n = sc.steps + 1
+    sub = sc.truth_substeps
+    h = sc.dt / sub
+    max_turn = sc.own_pursuit_turn_rate_deg_s * DEG * sc.dt
+    hold_steps = int(round(sc.own_pursuit_hold_s / sc.dt))
+
+    x = np.zeros(n); y = np.zeros(n); psi = np.zeros(n)
+    vx = np.zeros(n); vy = np.zeros(n)
+    x[0], y[0] = sc.own_x0, sc.own_y0
+    psi[0] = sc.own_psi0_deg * DEG
+    vx[0], vy[0] = sc.own_speed * math.cos(psi[0]), sc.own_speed * math.sin(psi[0])
+
+    # Noise is drawn for every step up front, exactly as in the open-loop path,
+    # so that turning pursuit on does not resequence the streams.
+    noise_all = rng_meas.standard_normal(n)
+    u_det = rng_det.random(n)
+    n_clutter = (rng_clutter.poisson(sc.clutter_rate, size=n) if sc.clutter_rate > 0
+                 else np.zeros(n, int))
+    fov = sc.clutter_fov_deg * DEG
+
+    per_step: list[np.ndarray] = [np.empty(0)]
+    truth_index: list[int | None] = [None]
+    in_fov = np.zeros(n, dtype=bool)
+    boresight = np.zeros(n)
+    last_bearing = None
+    last_seen = -10**9
+
+    for k in range(1, n):
+        # fly the previous heading for one step
+        psi[k] = psi[k - 1]
+        if last_bearing is not None and (k - 1 - last_seen) <= hold_steps:
+            err = wrap_pi(last_bearing - psi[k - 1])
+            psi[k] = wrap_pi(psi[k - 1] + np.clip(err, -max_turn, max_turn))
+        vx[k] = sc.own_speed * math.cos(psi[k])
+        vy[k] = sc.own_speed * math.sin(psi[k])
+        x[k] = x[k - 1] + vx[k] * sc.dt
+        y[k] = y[k - 1] + vy[k] * sc.dt
+
+        # now measure from where we ended up
+        pos = np.array([x[k], y[k]])
+        true_b = bearing(truth[k, :2], pos)
+        boresight[k] = psi[k]
+        off = abs(wrap_pi(true_b - psi[k]))
+        seen_fov = sc.sensor_fov_deg >= 360.0 or off <= 0.5 * sc.sensor_fov_deg * DEG
+        in_fov[k] = seen_fov
+
+        r = float(np.hypot(*(truth[k, :2] - pos)))
+        pd = sc.pd if sc.pd_half_range is None else sc.pd / (1.0 + (r / sc.pd_half_range) ** sc.pd_falloff_exponent)
+        detected = bool(u_det[k] < pd) and seen_fov
+
+        m = int(n_clutter[k])
+        false_b = wrap_pi(psi[k] + fov * (rng_clutter.random(m) - 0.5)) if m else np.empty(0)
+        pos_idx = int(rng_clutter.integers(0, m + 1)) if m else 0
+        if detected:
+            z = wrap_pi(true_b + sc.sigma_bearing * noise_all[k])
+            per_step.append(np.insert(false_b, pos_idx, z))
+            truth_index.append(pos_idx)
+            last_bearing, last_seen = z, k
+        else:
+            per_step.append(false_b)
+            truth_index.append(None)
+
+    own = OwnshipTrack(t=np.arange(n) * sc.dt, x=x, y=y, vx=vx, vy=vy, psi=psi)
+    return own, Detections(per_step=per_step, truth_index=truth_index)
 
 
 def target_range(truth: np.ndarray, own: OwnshipTrack) -> np.ndarray:

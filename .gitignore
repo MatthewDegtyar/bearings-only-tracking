@@ -1,23 +1,10 @@
-# Python
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
 venv/
-
-# macOS
 .DS_Store
 
-# Superseded sweeps. These predate the degree-5 cubature rule, nothing in the
-# tree references them, and together they are 22 MB against 750 KB for
-# everything else that is kept. Regenerate with scripts/sweep.py if needed.
-results/baseline.npz
-results/branch_cut.npz
-
-# WeasyPrint intermediate. It embeds absolute local paths so the renderer can
-# resolve the figures, which makes it both machine-specific and useless to
-# anyone else. The PDF beside it is the artifact; regenerate with
-# scripts/make_report.py.
-report/report.html
-results/baseline.scenario.json
-results/branch_cut.scenario.json
+# Large intermediate arrays. The JSON results the report and the viewer read
+# are committed; these are regenerable with scripts/sweep.py.
+results/*.npz
