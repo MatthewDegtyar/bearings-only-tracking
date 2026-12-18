@@ -8,3 +8,20 @@ venv/
 # Large intermediate arrays. The JSON results the report and the viewer read
 # are committed; these are regenerable with scripts/sweep.py.
 results/*.npz
+# --- safety ignores (auto) ---
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.pem
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.next/
+.DS_Store
+.ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/

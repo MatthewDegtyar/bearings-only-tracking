@@ -1,0 +1,12 @@
+Built a Monte Carlo harness for camera-only drone tracking, where the sensor
+gives direction but never distance, and used it to rule out approach geometries
+that cannot produce a usable track. Flying at a contact holds it in frame but
+accelerates along the line of sight, which carries no range information; the
+weaving path that does make range observable swings the target out of frame.
+
+Benchmarked FilterPy's EKF against a cubature filter on byte-identical
+measurement streams, scoring NEES/NIS consistency against the smallest effect
+each Monte Carlo could resolve, so null results stayed distinguishable from
+underpowered ones. The cubature filter's advantage was confined to badly
+initialised tracks, and to repairing the uncertainty a filter claims rather
+than the error it makes. Published as a browser viewer on GitHub Pages.
